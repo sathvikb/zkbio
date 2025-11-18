@@ -1,0 +1,176 @@
+// This file is part of ZkBio.
+// SPDX-License-Identifier: Apache-2.0
+// Licensed under the Apache License, Version 2.0.
+//
+// Minimal ZkBio contract:
+// - Researchers register datasets by committing to validated metadata.
+// - Access events are recorded on-chain as an audit trail root.
+// - Dataset owners gain a simple reputation score as an incentive.
+
+pragma language_version >= 0.16 && <= 0.18;
+
+import CompactStandardLibrary;
+
+// -----------------------------------------------------------------------------
+// Types
+// -----------------------------------------------------------------------------
+
+// Per-dataset state stored on the ledger.
+struct DatasetRecord {
+  owner: ZswapCoinPublicKey;
+  metaCommit: Bytes<32>;    // commitment to validated dataset + QA attributes
+  rewardWeight: Uint<128>;  // how "valuable" this dataset is
+  uploads: Uint<64>;
+  accesses: Uint<64>;
+}
+
+// -----------------------------------------------------------------------------
+// Ledger state
+// -----------------------------------------------------------------------------
+
+// Map from datasetId (arbitrary 32-byte key) to dataset metadata.
+export ledger datasets: Map<Bytes<32>, DatasetRecord>;
+
+// Very simple researcher reputation: owner pubkey -> score.
+export ledger reputation: Map<ZswapCoinPublicKey, Uint<128>>;
+
+// Single audit root anchoring all dataset and access events.
+// You can reconstruct actual logs off-chain.
+export ledger auditRoot: Bytes<32>;
+
+// -----------------------------------------------------------------------------
+// Helpers
+// -----------------------------------------------------------------------------
+
+// Update audit root by hashing the old root with a new event payload.
+// To stay minimal, we just hash an opaque Bytes<32> "eventCommit".
+circuit appendAudit(eventCommit: Bytes<32>): [] {
+  const oldRoot: Bytes<32> = auditRoot;
+  const combined: Bytes<32> = persistentHash<Bytes<32>>((oldRoot, eventCommit));
+  auditRoot = combined;
+}
+
+// Bind a caller-supplied blockTime to the actual ledger block time.
+// This ensures they can't lie about timestamps.
+circuit checkBlockTime(time: Uint<64>): [] {
+  const publicTime: Uint<64> = disclose(time);
+  assert(blockTimeGte(publicTime), "");
+  assert(blockTimeLte(publicTime), "");
+}
+
+// -----------------------------------------------------------------------------
+// Init
+// -----------------------------------------------------------------------------
+
+// Initialise contract: set auditRoot to zero.
+export circuit init(): [] {
+  auditRoot = default<Bytes<32>>;
+}
+
+// -----------------------------------------------------------------------------
+// 1) Data upload + audit
+// -----------------------------------------------------------------------------
+
+// Register or update a dataset.
+//
+// - datasetId: arbitrary 32-byte key (e.g. hash of off-chain ID)
+// - metaCommit: commitment to validated dataset metadata (QA, standards, etc.)
+// - rewardWeight: used for later incentives
+// - blockTime: caller-provided, but checked against ledger time
+export circuit uploadDataset(
+  datasetId: Bytes<32>,
+  metaCommit: Bytes<32>,
+  rewardWeight: Uint<128>,
+  blockTime: Uint<64>
+): [] {
+  checkBlockTime(blockTime);
+
+  const caller: ZswapCoinPublicKey = ownPublicKey();
+  const publicDatasetId: Bytes<32> = disclose(datasetId);
+  const publicMetaCommit: Bytes<32> = disclose(metaCommit);
+  const publicRewardWeight: Uint<128> = disclose(rewardWeight);
+
+  // Use 'datasets.maybeGet' instead of 'datasets.get'
+  const maybe: DatasetRecord = datasets.lookup(publicDatasetId);
+
+  const uploads: Uint<64> = maybe.uploads;
+  const accesses: Uint<64> = maybe.accesses;
+
+
+  const record: DatasetRecord = DatasetRecord {
+    owner: caller,
+    metaCommit: publicMetaCommit,
+    rewardWeight: publicRewardWeight,
+    uploads: uploads,
+    accesses: accesses
+  };
+
+  // Store dataset state.
+  datasets.insert(publicDatasetId, record);
+
+  // Minimal "upload" audit event: hash (caller, datasetId, blockTime).
+  const eventCommit: Bytes<32> =
+    persistentHash<Bytes<32>>((caller, publicDatasetId));
+  appendAudit(eventCommit);
+}
+
+// -----------------------------------------------------------------------------
+// 2) Secure access logging + incentives
+// -----------------------------------------------------------------------------
+
+// Record that the caller accessed a dataset.
+// In a full system, the ZK proof of authorisation is checked off-chain,
+// and this call is only made if the proof verifies.
+//
+// - datasetId: the dataset being accessed
+// - blockTime: caller-provided, checked against ledger time
+export circuit recordAccess(
+  datasetId: Bytes<32>,
+  blockTime: Uint<64>
+): [] {
+  checkBlockTime(blockTime);
+
+  const caller: ZswapCoinPublicKey = ownPublicKey();
+  const publicDatasetId: Bytes<32> = disclose(datasetId);
+  const maybe = datasets.lookup(publicDatasetId);
+
+  const old: DatasetRecord = maybe;
+
+  // Increment on-chain access counter.
+  const updated: DatasetRecord = DatasetRecord {
+    owner: old.owner,
+    metaCommit: old.metaCommit,
+    rewardWeight: old.rewardWeight,
+    uploads: old.uploads,
+    accesses: old.accesses
+  };
+
+  datasets.insert(publicDatasetId, updated);
+
+  // Simple incentive: bump owner's reputation by rewardWeight.
+  const maybeRep: Uint<128> = reputation.lookup(old.owner);
+
+  const oldScore: Uint<128> = maybeRep;
+
+  const newScore: Uint<128> = oldScore + maybeRep;
+
+  reputation.insert(old.owner, newScore);
+
+  // Minimal "access" audit event: hash (caller, datasetId, blockTime, 1).
+  const eventCommit: Bytes<32> =
+    persistentHash<Bytes<32>>((caller, publicDatasetId));
+  appendAudit(eventCommit);
+}
+
+// -----------------------------------------------------------------------------
+// 3) Read-only helper for the UI
+// -----------------------------------------------------------------------------
+
+// Get a researcher's reputation score.
+export circuit getReputation(
+  who: ZswapCoinPublicKey
+): Uint<128> {
+  const publicWho: ZswapCoinPublicKey = disclose(who);
+  const maybeRep: Uint<128> = reputation.lookup(publicWho);
+    return maybeRep;
+}
